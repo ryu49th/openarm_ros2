@@ -41,4 +41,10 @@ install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(PROGRAMS
+  scripts/test_arm_direct.py
+  scripts/test_arm_moveit.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_package()
