@@ -23,6 +23,7 @@
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/string.hpp"
 
 namespace openarm_hardware {
 
@@ -82,10 +83,98 @@ bool OpenArm_v10HW::parse_config(const hardware_interface::HardwareInfo& info) {
     }
   }
 
+  // Gravity compensation toggle (default: on)
+  it = info.hardware_parameters.find("gravity_compensation");
+  if (it != info.hardware_parameters.end()) {
+    std::string value = it->second;
+    std::transform(value.begin(), value.end(), value.begin(), ::tolower);
+    gravity_compensation_enabled_ = (value == "true");
+  }
+
+  // KDL chain endpoints. Defaults match the openarm URDF.
+  // Bimanual: arm_prefix is "left_"/"right_" -> start at body link.
+  // Single arm: empty prefix -> start at the arm's own base link.
+  it = info.hardware_parameters.find("gravity_base_link");
+  if (it != info.hardware_parameters.end()) {
+    gravity_base_link_ = it->second;
+  } else {
+    gravity_base_link_ =
+        arm_prefix_.empty() ? "openarm_link0" : "openarm_body_link0";
+  }
+
+  it = info.hardware_parameters.find("gravity_tip_link");
+  if (it != info.hardware_parameters.end()) {
+    gravity_tip_link_ = it->second;
+  } else {
+    gravity_tip_link_ = "openarm_" + arm_prefix_ + "link7";
+  }
+
   RCLCPP_INFO(rclcpp::get_logger("OpenArm_v10HW"),
-              "Configuration: CAN=%s, arm_prefix=%s, hand=%s, can_fd=%s",
+              "Configuration: CAN=%s, arm_prefix=%s, hand=%s, can_fd=%s, "
+              "gravity_comp=%s (chain %s -> %s)",
               can_interface_.c_str(), arm_prefix_.c_str(),
-              hand_ ? "enabled" : "disabled", can_fd_ ? "enabled" : "disabled");
+              hand_ ? "enabled" : "disabled", can_fd_ ? "enabled" : "disabled",
+              gravity_compensation_enabled_ ? "on" : "off",
+              gravity_base_link_.c_str(), gravity_tip_link_.c_str());
+  return true;
+}
+
+bool OpenArm_v10HW::init_dynamics() {
+  // Subscribe to /robot_description (transient_local) to get the URDF.
+  auto node = rclcpp::Node::make_shared(
+      "openarm_v10hw_dynamics_init_" +
+      (arm_prefix_.empty() ? std::string("default") : arm_prefix_));
+
+  std::string urdf_xml;
+  bool got_urdf = false;
+
+  rclcpp::QoS qos(1);
+  qos.transient_local().reliable();
+
+  auto sub = node->create_subscription<std_msgs::msg::String>(
+      "/robot_description", qos,
+      [&urdf_xml, &got_urdf](const std_msgs::msg::String::SharedPtr msg) {
+        urdf_xml = msg->data;
+        got_urdf = true;
+      });
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!got_urdf && std::chrono::steady_clock::now() < deadline) {
+    rclcpp::spin_some(node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  if (!got_urdf) {
+    RCLCPP_WARN(rclcpp::get_logger("OpenArm_v10HW"),
+                "No /robot_description received within 5s; gravity "
+                "compensation disabled");
+    return false;
+  }
+
+  dynamics_ = std::make_unique<Dynamics>("", gravity_base_link_,
+                                         gravity_tip_link_);
+  if (!dynamics_->InitFromString(urdf_xml)) {
+    RCLCPP_WARN(rclcpp::get_logger("OpenArm_v10HW"),
+                "Dynamics init failed (chain %s -> %s); gravity comp disabled",
+                gravity_base_link_.c_str(), gravity_tip_link_.c_str());
+    dynamics_.reset();
+    return false;
+  }
+
+  if (dynamics_->GetNrOfJoints() != ARM_DOF) {
+    RCLCPP_WARN(rclcpp::get_logger("OpenArm_v10HW"),
+                "KDL chain has %zu joints, expected %zu; gravity comp disabled",
+                dynamics_->GetNrOfJoints(), ARM_DOF);
+    dynamics_.reset();
+    return false;
+  }
+
+  gravity_torques_.assign(ARM_DOF, 0.0);
+  RCLCPP_INFO(rclcpp::get_logger("OpenArm_v10HW"),
+              "Dynamics initialized for chain %s -> %s (%zu joints)",
+              gravity_base_link_.c_str(), gravity_tip_link_.c_str(),
+              dynamics_->GetNrOfJoints());
   return true;
 }
 
@@ -219,6 +308,11 @@ OpenArm_v10HW::export_command_interfaces() {
 hardware_interface::CallbackReturn OpenArm_v10HW::on_activate(
     const rclcpp_lifecycle::State& /*previous_state*/) {
   RCLCPP_INFO(rclcpp::get_logger("OpenArm_v10HW"), "Activating OpenArm V10...");
+
+  if (gravity_compensation_enabled_ && !dynamics_) {
+    init_dynamics();
+  }
+
   openarm_->set_callback_mode_all(openarm::damiao_motor::CallbackMode::STATE);
   openarm_->enable_all();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -279,11 +373,18 @@ hardware_interface::return_type OpenArm_v10HW::read(
 
 hardware_interface::return_type OpenArm_v10HW::write(
     const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/) {
+  // Compute gravity-compensation feedforward torques from current joint state
+  if (dynamics_) {
+    dynamics_->GetGravity(pos_states_.data(), gravity_torques_.data());
+  }
+
   // Control arm motors with MIT control
   std::vector<openarm::damiao_motor::MITParam> arm_params;
   for (size_t i = 0; i < ARM_DOF; ++i) {
+    const double tau_ff =
+        tau_commands_[i] + (dynamics_ ? gravity_torques_[i] : 0.0);
     arm_params.push_back(
-        {kp_[i], kd_[i], pos_commands_[i], vel_commands_[i], tau_commands_[i]});
+        {kp_[i], kd_[i], pos_commands_[i], vel_commands_[i], tau_ff});
   }
   openarm_->get_arm().mit_control_all(arm_params);
   // Control gripper if enabled

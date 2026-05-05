@@ -25,6 +25,7 @@
 #include "hardware_interface/hardware_info.hpp"
 #include "hardware_interface/system_interface.hpp"
 #include "hardware_interface/types/hardware_interface_return_values.hpp"
+#include "openarm_hardware/dynamics.hpp"
 #include "openarm_hardware/visibility_control.h"
 #include "rclcpp/macros.hpp"
 #include "rclcpp_lifecycle/state.hpp"
@@ -120,8 +121,17 @@ class OpenArm_v10HW : public hardware_interface::SystemInterface {
   bool hand_;
   bool can_fd_;
 
+  // Gravity-compensation configuration
+  std::string gravity_base_link_;
+  std::string gravity_tip_link_;
+  bool gravity_compensation_enabled_ = true;
+
   // OpenArm instance
   std::unique_ptr<openarm::can::socket::OpenArm> openarm_;
+
+  // Gravity-compensation dynamics
+  std::unique_ptr<Dynamics> dynamics_;
+  std::vector<double> gravity_torques_;
 
   // Generated joint names for this arm instance
   std::vector<std::string> joint_names_;
@@ -138,6 +148,7 @@ class OpenArm_v10HW : public hardware_interface::SystemInterface {
   void return_to_zero();
   bool parse_config(const hardware_interface::HardwareInfo& info);
   void generate_joint_names();
+  bool init_dynamics();
 
   // Gripper mapping functions
   double joint_to_motor_radians(double joint_value);
